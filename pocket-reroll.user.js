@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Pocket Reroll 🐾 | 리롤중독 랙시 나야 나 🙋‍♀️
 // @namespace    pocket-reroll-independent
-// @version      1.0.1
+// @version      1.0.2
 // @description  리롤 답변 비교·선택 삭제·문단 편집·방별 보관·원본 복구
 // @match        https://crack.wrtn.ai/*
 // @match        https://crack.wrtn.com/*
@@ -14,10 +14,10 @@
 (() => {
 'use strict';
 const ROOT='pocket-reroll-v01';
-const VERSION='1.0.1';
+const VERSION='1.0.2';
 const UPDATE_META='https://raw.githubusercontent.com/qwerty1816/-reroll/main/pocket-reroll.meta.js';
 const UPDATE_INSTALL='https://raw.githubusercontent.com/qwerty1816/-reroll/main/pocket-reroll.user.js';
-const RELEASE_NOTES=["원하는 리롤 답변을 선택해서 삭제할 수 있어요!", "현재 답변 보호 · 삭제 전 텍스트 보관"];
+const RELEASE_NOTES=["업데이트 알림 확인을 더 빠르게 개선했어요!", "설정에서 업데이트를 직접 확인할 수 있어요.", "리롤 답변 선택 삭제 · 현재 답변 보호 · 삭제 전 보관"];
 if(document.getElementById(ROOT)) return;
 const API='https://crack-api.wrtn.ai/crack-gen/v3';
 const GROUP='[data-message-group-id]';
@@ -254,6 +254,16 @@ function renderSettings(main){
  for(const [mode,label,desc] of [['inline','답변 옆','리롤 답변이 있는 곳에만 발바닥 아이콘을 표시해요. 공간이 부족하면 이동식 버튼이 나타나요.'],['floating','항상 표시','채팅 화면에 작은 발바닥 아이콘을 띄워요. 드래그해서 원하는 위치에 놓을 수 있어요.']]){
  const b=button('',()=>setMode(mode),'pick '+(prefs.mode===mode?'active':''));b.setAttribute('aria-pressed',String(prefs.mode===mode));b.append(el('div','heading',(prefs.mode===mode?'✓ ':'')+label),el('span','muted',desc));c.append(b)
  }main.append(c);
+ const u=el('div','card'),actions=el('div','row');
+ u.append(el('div','heading','업데이트'),el('p','muted','설치된 버전 v'+VERSION));
+ const check=button(manualChecking?'확인 중…':'업데이트 확인',manualCheckUpdates,'primary');check.disabled=manualChecking;
+ actions.append(check);
+ if(manualUpdate&&versionCmp(manualUpdate.version,VERSION)>0){
+  const install=el('a','btn','업데이트');install.href=UPDATE_INSTALL;install.target='_blank';install.rel='noopener noreferrer';actions.append(install);
+ }
+ u.append(actions);
+ if(manualMessage){const msg=el('p','muted',manualMessage);msg.setAttribute('role','status');u.append(msg)}
+ main.append(u);
 }
 function renderAnswers(main){
  const b=S.bundle;
@@ -448,13 +458,29 @@ function tick(){const r=room();if(r!==S.r&&!S.open)S.reload=false;if(S.open&&r!=
 const VERSION_KEY='release-notice-v1';
 const versionNumber=v=>typeof v==='string'&&/^\d{1,6}\.\d{1,6}\.\d{1,6}$/.test(v)?v.split('.').map(Number):null;
 function versionCmp(a,b){const x=versionNumber(a),y=versionNumber(b);if(!x||!y)return x?1:y?-1:0;for(let i=0;i<3;i++)if(x[i]!==y[i])return Math.sign(x[i]-y[i]);return 0}
+const UPDATE_INTERVAL=60000,UPDATE_ENTRY_COOLDOWN=10000;
 let pendingUpdate=null,updateCover=null,checkingUpdate=false,nextCheck=0;
-async function changeVersionState(change){
+let urgentUpdate=true,lastUpdateRoom='',manualChecking=false,manualMessage='',manualUpdate=null,metaProbe=null;
+let volatileVersionState={key:VERSION_KEY,room:'',kind:'update-status',installed:VERSION,seen:'',checkedAt:0};
+let versionStorageFailed=false;
+async function persistVersionState(change){
  const d=await db();return new Promise((resolve,reject)=>{
   const tx=d.transaction('entries','readwrite'),store=tx.objectStore('entries'),q=store.get(VERSION_KEY);let result;
   q.onsuccess=()=>{try{const state=q.result?.kind==='update-status'?q.result:{key:VERSION_KEY,room:'',kind:'update-status',installed:VERSION,seen:'',checkedAt:0};result=change(state);store.put(state)}catch(e){tx.abort()}};
   tx.oncomplete=()=>resolve(result);tx.onerror=tx.onabort=()=>reject(Error('업데이트 확인 저장소를 사용할 수 없어요.'));
  });
+}
+// Update notifications must not stop when the optional archive storage fails.
+async function changeVersionState(change){
+ if(!versionStorageFailed){
+  let snapshot;
+  try{
+   const result=await persistVersionState(state=>{const result=change(state);snapshot=JSON.parse(JSON.stringify(state));return result});
+   if(snapshot)volatileVersionState=snapshot;
+   return result;
+  }catch{versionStorageFailed=true}
+ }
+ return change(volatileVersionState);
 }
 function parseUpdateMeta(source){
  if(typeof source!=='string'||source.length>32768||!source.startsWith('// ==UserScript=='))return null;
@@ -462,9 +488,36 @@ function parseUpdateMeta(source){
  let notes=[];try{const x=JSON.parse(source.match(/^\/\/ release-notes: (.+)$/m)?.[1]||'[]');if(Array.isArray(x))notes=x.filter(t=>typeof t==='string'&&t.trim()).slice(0,3).map(t=>t.trim().slice(0,100))}catch{}
  return {version:v,notes:notes.length?notes:['새 버전이 공개됐어요.']};
 }
-async function readUpdateMeta(){
- const controller=new AbortController(),timeout=setTimeout(()=>controller.abort(),8000);
- try{const response=await fetch(UPDATE_META,{credentials:'omit',cache:'no-store',referrerPolicy:'no-referrer',signal:controller.signal});if(!response.ok)return null;return parseUpdateMeta(await response.text())}finally{clearTimeout(timeout)}
+function readUpdateMeta(){
+ // Parallel callers share a single small, public metadata request.
+ if(metaProbe)return metaProbe;
+ metaProbe=(async()=>{
+  const controller=new AbortController(),timeout=setTimeout(()=>controller.abort(),8000);
+  try{
+   const response=await fetch(UPDATE_META+'?check='+Date.now(),{credentials:'omit',cache:'no-store',referrerPolicy:'no-referrer',signal:controller.signal});
+   if(!response.ok)return null;
+   return parseUpdateMeta(await response.text());
+  }catch{return null}finally{clearTimeout(timeout)}
+ })().finally(()=>{metaProbe=null});
+ return metaProbe;
+}
+function refreshUpdateSettings(){if(S.open&&S.tab==='settings'&&!S.busy)render()}
+async function manualCheckUpdates(){
+ if(manualChecking||S.busy)return;
+ manualChecking=true;manualMessage='최신 버전을 확인하고 있어요.';manualUpdate=null;refreshUpdateSettings();
+ try{
+  const remote=await readUpdateMeta();
+  if(!remote){manualMessage='업데이트를 확인하지 못했어요. 연결을 확인하고 다시 시도해 주세요.';return}
+  manualUpdate=remote;
+  manualMessage=versionCmp(remote.version,VERSION)>0?'새 버전 v'+remote.version+'이 있어요!':'현재 최신 버전이에요.';
+  await changeVersionState(state=>{
+   state.checkedAt=Date.now();
+   if(versionCmp(remote.version,VERSION)>0){state.available=remote;if(versionCmp(remote.version,state.seen)>0)pendingUpdate=remote}
+   else state.available=null;
+  });
+  nextCheck=Date.now()+UPDATE_INTERVAL;
+ }catch{manualMessage='업데이트를 확인하지 못했어요. 다시 시도해 주세요.'}
+ finally{manualChecking=false;refreshUpdateSettings()}
 }
 function dismissUpdate(){updateCover?.remove();updateCover=null}
 function showUpdate(info){
@@ -493,23 +546,29 @@ async function maybeShowUpdate(){
  }catch{}finally{claimingUpdate=false}
 }
 async function checkUpdates(){
- if(checkingUpdate||pendingUpdate||updateCover||S.open||S.busy||!room()||document.hidden||Date.now()<nextCheck)return;
- checkingUpdate=true;nextCheck=Date.now()+30*60*1000;
+ if(checkingUpdate||manualChecking||pendingUpdate||updateCover||S.busy||!room()||document.hidden||Date.now()<nextCheck)return;
+ checkingUpdate=true;
+ const interval=urgentUpdate?UPDATE_ENTRY_COOLDOWN:UPDATE_INTERVAL;
+ urgentUpdate=false;nextCheck=Date.now()+UPDATE_INTERVAL;
  try{
   const status=await changeVersionState(state=>{
    if(versionCmp(VERSION,state.installed)>0&&versionCmp(VERSION,state.seen)<=0)state.installed=VERSION;
-   const installed=versionCmp(VERSION,state.installed)>0;
-   if(installed)return {installed:true};
-   if(versionCmp(state.available?.version,VERSION)>0&&versionCmp(state.available.version,state.seen)>0)return {cached:state.available};
-   const fetchNow=!state.checkedAt||Date.now()-state.checkedAt>=30*60*1000||Date.now()<state.checkedAt;
-   if(fetchNow)state.checkedAt=Date.now();return {fetchNow}
+   if(versionCmp(VERSION,state.installed)>0)return {installed:true};
+   const now=Date.now(),age=now-Number(state.checkedAt||0);
+   if(versionCmp(state.available?.version,VERSION)>0&&versionCmp(state.available.version,state.seen)>0&&age>=0&&age<UPDATE_INTERVAL)return {cached:state.available};
+   if(!state.checkedAt||!Number.isFinite(age)||age>=interval||age<0){state.checkedAt=now;return {fetchNow:true}}
+   return {wait:interval-age};
   });
   if(status?.installed)pendingUpdate={version:VERSION,notes:RELEASE_NOTES,installed:true};
   else if(status?.cached)pendingUpdate=status.cached;
+  else if(status?.wait>0){nextCheck=Date.now()+status.wait;if(interval===UPDATE_ENTRY_COOLDOWN)urgentUpdate=true;}
   else if(status?.fetchNow){
    const remote=await readUpdateMeta();
-   if(remote&&versionCmp(remote.version,VERSION)>0){
-    const eligible=await changeVersionState(state=>{state.available=remote;return versionCmp(remote.version,state.seen)>0});
+   if(remote){
+    const eligible=await changeVersionState(state=>{
+     state.available=versionCmp(remote.version,VERSION)>0?remote:null;
+     return state.available&&versionCmp(remote.version,state.seen)>0;
+    });
     if(eligible)pendingUpdate=remote;
    }
   }
@@ -517,6 +576,13 @@ async function checkUpdates(){
  }catch{}finally{checkingUpdate=false}
 }
 document.addEventListener('keydown',e=>{if(updateCover&&e.key==='Escape')dismissUpdate()});
-function periodic(){tick();if(pendingUpdate)void maybeShowUpdate();else void checkUpdates()}
+function wakeUpdate(){urgentUpdate=true;nextCheck=0}
+document.addEventListener('visibilitychange',()=>{if(!document.hidden){wakeUpdate();periodic()}});
+window.addEventListener('pageshow',()=>{wakeUpdate();periodic()});
+function periodic(){
+ tick();
+ const r=room();if(r!==lastUpdateRoom){lastUpdateRoom=r;wakeUpdate()}
+ if(pendingUpdate)void maybeShowUpdate();else void checkUpdates();
+}
 setInterval(periodic,1200);periodic();
 })();
